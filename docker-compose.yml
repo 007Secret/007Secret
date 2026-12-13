@@ -32,7 +32,7 @@ services:
     container_name: 007secret-redis
     image: redis:8.2-alpine
     pull_policy: missing
-    ports:
+    expose:
       - "6379"
     restart: unless-stopped
     networks:
