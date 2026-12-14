@@ -184,4 +184,30 @@ describe('ViewSecret', () => {
 
     expect(wrapper.text()).toContain('尝试次数过多，请稍后再试')
   })
+
+  it('preserves mixed-case extraction codes without CSS uppercase and allows retrying after a typo', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce({ ok: false, status: 404 })
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ content: 'recovered after typo' }) })
+    vi.stubGlobal('fetch', fetchMock)
+    const wrapper = mount(ViewSecret)
+
+    const input = wrapper.get('input[aria-label="提取码"]')
+    expect(input.classes()).not.toContain('uppercase')
+
+    await input.setValue('aB3xY8')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('密钥不存在、已失效或提取码错误')
+    await wrapper.get('button[data-test="retry-button"]').trigger('click')
+    await flushPromises()
+
+    await wrapper.get('input[aria-label="提取码"]').setValue('aB3xY9')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+
+    expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toEqual({ password: 'aB3xY9' })
+    expect(wrapper.text()).toContain('recovered after typo')
+  })
 })

@@ -98,5 +98,10 @@ describe('HomeView', () => {
       content: 'report.pdf',
       attachment: { name: 'report.pdf', size: file.size, type: 'application/pdf' },
     })
+
+    // Clicking "创建新的分享" resets the form cleanly (invoking any active WebRTC sender cleanup).
+    const resetBtn = wrapper.findAll('button').find(btn => btn.text() === '创建新的分享')!
+    await resetBtn.trigger('click')
+    expect(wrapper.find('textarea[aria-label="秘密内容"]').exists()).toBe(true)
   })
 })

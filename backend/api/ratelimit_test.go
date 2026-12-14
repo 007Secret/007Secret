@@ -92,6 +92,28 @@ func TestSecretGetGuardRateLimitsPerIP(t *testing.T) {
 	}
 }
 
+func TestSecretCreateGuardRateLimitsPerIP(t *testing.T) {
+	router := gin.New()
+	router.POST("/api/secret", NewSecretCreateGuard(), func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{})
+	})
+
+	var last *httptest.ResponseRecorder
+	for i := 0; i < secretCreateIPLimit+1; i++ {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/secret", nil)
+		router.ServeHTTP(rec, req)
+		last = rec
+	}
+
+	if last.Code != http.StatusTooManyRequests {
+		t.Fatalf("create request after %d requests from one IP = %d, want %d", secretCreateIPLimit+1, last.Code, http.StatusTooManyRequests)
+	}
+	if last.Header().Get("Retry-After") == "" {
+		t.Fatal("throttled create response should carry a Retry-After header")
+	}
+}
+
 func TestSecurityHeaders(t *testing.T) {
 	router := gin.New()
 	router.Use(NewSecurityHeaders())
@@ -160,5 +182,32 @@ func TestCreateSecretHandlerRejectsOversizedBody(t *testing.T) {
 
 	if rec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("oversized body status = %d, want %d", rec.Code, http.StatusRequestEntityTooLarge)
+	}
+}
+
+func TestNormalizeRateLimitIPBucketsIPv6By64Prefix(t *testing.T) {
+	first := normalizeRateLimitIP("2001:db8:abcd:1234::1")
+	second := normalizeRateLimitIP("2001:db8:abcd:1234:ffff:eeee:dddd:cccc")
+	different := normalizeRateLimitIP("2001:db8:abcd:1235::1")
+
+	if first != second {
+		t.Fatalf("same /64 addresses normalized differently: %q vs %q", first, second)
+	}
+	if first == different {
+		t.Fatalf("different /64 prefixes collided: %q", first)
+	}
+}
+
+func TestFailureLockCapsConcurrentInFlightGuesses(t *testing.T) {
+	lock := newFailureLock(3, time.Minute, time.Minute)
+	const key = "1234567890abcdef"
+
+	for i := 0; i < 3; i++ {
+		if allowed, _ := lock.reserve(key); !allowed {
+			t.Fatalf("in-flight reservation %d should succeed", i+1)
+		}
+	}
+	if allowed, _ := lock.reserve(key); allowed {
+		t.Fatal("4th concurrent in-flight guess must be blocked before PBKDF2 runs")
 	}
 }

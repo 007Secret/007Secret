@@ -82,7 +82,7 @@ function connectAttachment() {
         attachmentState.value = 'error'
         attachmentStatus.value = message
       },
-    })
+    }, attachment.value)
   } catch {
     attachmentState.value = 'error'
     attachmentStatus.value = '无法启动 WebRTC 点对点连接，请检查浏览器支持与网络权限后重试。'
@@ -125,6 +125,10 @@ async function copyContent() {
   }
 }
 
+function retryInput() {
+  error.value = ''
+}
+
 function goHome() {
   router.push('/')
 }
@@ -140,7 +144,7 @@ function goHome() {
         <div class="mx-auto my-7 flex max-w-xl items-center justify-center gap-3 text-xs text-[var(--muted)] sm:gap-6 sm:text-sm"><strong class="text-[var(--primary)]">① 验证提取码</strong><span>→</span><span>② 查看内容</span><span>→</span><span>③ 自动销毁</span></div>
 
         <form class="app-surface mx-auto max-w-2xl space-y-5 rounded-[24px] p-6 text-left sm:p-8" @submit.prevent="viewSecret">
-          <div><label for="password" class="mb-2 block text-sm font-bold">提取码</label><input id="password" v-model="password" aria-label="提取码" type="text" autocomplete="one-time-code" spellcheck="false" placeholder="请输入提取码" class="h-16 w-full rounded-2xl border border-[var(--line)] bg-[var(--surface-soft)] px-5 text-center font-mono text-2xl font-black uppercase tracking-[.3em] text-[var(--text)] outline-none transition placeholder:text-base placeholder:font-normal placeholder:tracking-normal focus:border-[var(--primary)] focus:ring-4 focus:ring-blue-500/10"></div>
+          <div><label for="password" class="mb-2 block text-sm font-bold">提取码</label><input id="password" v-model="password" aria-label="提取码" type="text" autocomplete="one-time-code" spellcheck="false" placeholder="请输入提取码（区分大小写）" class="h-16 w-full rounded-2xl border border-[var(--line)] bg-[var(--surface-soft)] px-5 text-center font-mono text-2xl font-black tracking-[.3em] text-[var(--text)] outline-none transition placeholder:text-base placeholder:font-normal placeholder:tracking-normal focus:border-[var(--primary)] focus:ring-4 focus:ring-blue-500/10"></div>
           <div class="flex items-center gap-2 text-xs text-[var(--muted)]"><svg class="h-4 w-4 text-[var(--primary)]" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m12 3 8 3v5c0 5-3.4 8.4-8 10-4.6-1.6-8-5-8-10V6l8-3Z" stroke="currentColor" stroke-width="1.8"/></svg>提取码仅用于本次解密</div>
           <button type="submit" :disabled="!password.trim() || loading" class="flex h-14 w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-b from-blue-500 to-blue-700 font-bold text-white shadow-lg shadow-blue-600/20 transition hover:-translate-y-0.5 disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:translate-y-0"><svg v-if="loading" class="h-5 w-5 animate-spin" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-opacity=".3" stroke-width="3"/><path d="M21 12a9 9 0 0 0-9-9" stroke="currentColor" stroke-width="3" stroke-linecap="round"/></svg><span>{{ loading ? '正在解密…' : '解密并查看' }}</span></button>
           <div class="flex gap-3 rounded-xl border border-amber-400/50 bg-amber-500/10 p-4 text-sm text-[var(--warning)]"><span aria-hidden="true">⚠</span><div><strong class="block">打开前请确认</strong><span>成功读取后，此链接将永久失效</span></div></div>
@@ -173,10 +177,13 @@ function goHome() {
         <div class="app-surface mx-auto max-w-xl space-y-5 rounded-[24px] p-6 sm:p-9">
           <div class="mx-auto grid h-14 w-14 place-items-center rounded-full bg-red-500/10 text-2xl font-bold text-[var(--danger)]">!</div>
           <div><p class="text-sm font-bold text-[var(--muted)]">无法读取</p><h1 class="mt-1 text-3xl font-black tracking-tight sm:text-4xl">这个秘密已不存在</h1><p class="mt-2 text-sm text-[var(--muted)]">链接可能已被查看、过期，或输入有误</p></div>
-          <div role="alert" class="rounded-xl border border-red-400/40 bg-red-500/10 p-4 text-left text-sm text-[var(--danger)]"><strong class="block">链接已失效</strong>{{ error }}</div>
-          <div class="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--surface-soft)] p-4 text-left text-sm text-[var(--muted)]"><p>✓ 内容已被读取并销毁</p><p>✓ 分享链接已过期</p><p>✓ 链接地址不完整</p></div>
-          <button data-test="home-button" class="h-13 w-full rounded-xl bg-[var(--primary)] font-bold text-white" @click="goHome">返回首页</button>
-          <p class="text-xs text-[var(--muted)]">一次性秘密在读取后无法恢复</p>
+          <div role="alert" class="rounded-xl border border-red-400/40 bg-red-500/10 p-4 text-left text-sm text-[var(--danger)]"><strong class="block">无法完成提取</strong>{{ error }}</div>
+          <div class="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--surface-soft)] p-4 text-left text-sm text-[var(--muted)]"><p>✓ 若只是提取码输入有误，秘密尚未销毁，可重新输入</p><p>✓ 内容已被他人读取并销毁，或分享链接已过期</p><p>✓ 短时间内尝试次数过多，请稍后再试</p></div>
+          <div class="space-y-3">
+            <button type="button" data-test="retry-button" class="h-13 w-full rounded-xl bg-[var(--primary)] font-bold text-white" @click="retryInput">重新输入提取码</button>
+            <button type="button" data-test="home-button" class="h-13 w-full rounded-xl border border-[var(--line)] bg-[var(--surface)] font-bold text-[var(--primary)] hover:bg-[var(--primary-soft)]" @click="goHome">返回首页</button>
+          </div>
+          <p class="text-xs text-[var(--muted)]">一次性秘密仅在验证成功读取后销毁</p>
         </div>
       </template>
     </div>

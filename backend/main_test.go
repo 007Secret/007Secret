@@ -46,3 +46,21 @@ func TestSecretRetrievalRouteStillRegistered(t *testing.T) {
 		t.Fatal("POST /api/secret/get must remain registered")
 	}
 }
+
+func TestCORSNotWildcardWithCredentialsByDefault(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router := setupRouter()
+
+	req := httptest.NewRequest(http.MethodOptions, "/api/secret", nil)
+	req.Header.Set("Origin", "https://evil.example")
+	req.Header.Set("Access-Control-Request-Method", http.MethodPost)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if got := rec.Header().Get("Access-Control-Allow-Origin"); got == "*" || got == "https://evil.example" {
+		t.Fatalf("Access-Control-Allow-Origin = %q, want empty by default", got)
+	}
+	if got := rec.Header().Get("Access-Control-Allow-Credentials"); got == "true" {
+		t.Fatal("Access-Control-Allow-Credentials must not be true by default")
+	}
+}

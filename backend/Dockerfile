@@ -22,9 +22,13 @@ FROM alpine:3.19
 
 WORKDIR /app
 
+# 使用非 root 用户运行后端服务，降低容器被突破后的权限面
+RUN addgroup -S appgroup && adduser -S -G appgroup -H appuser
+
 # 只复制二进制文件：镜像中不包含 .env
-# 容器内配置的唯一来源就是下面的 ENV（docker-compose.yml 不再重复声明）
+# 非敏感默认配置来自下方 ENV，敏感凭据（REDIS_PASSWORD）通过运行时环境变量注入
 COPY --from=builder /app/main .
+RUN chown appuser:appgroup /app/main
 
 ENV GIN_MODE=release \
     REDIS_HOST=redis \
@@ -35,6 +39,8 @@ ENV GIN_MODE=release \
 
 # 容器内不读取 .env（config.Init 依据此开关判断），配置只能来自环境变量
 ENV LOAD_DOTENV=false
+
+USER appuser
 
 # 暴露端口（如需改端口，改上面的 PORT 与这里、以及前端 BACKEND_PORT 保持一致）
 EXPOSE 8080

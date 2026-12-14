@@ -8,9 +8,9 @@ import (
 	"io"
 )
 
-// EncryptData 使用AES-GCM加密数据
+// EncryptDataWithAAD 使用AES-GCM加密数据，并绑定额外认证数据（AAD）
 // key 必须是16, 24, 或 32字节长度，对应AES-128, AES-192, 或 AES-256
-func EncryptData(plaintext []byte, key []byte) ([]byte, error) {
+func EncryptDataWithAAD(plaintext []byte, key []byte, aad []byte) ([]byte, error) {
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, err
@@ -29,13 +29,13 @@ func EncryptData(plaintext []byte, key []byte) ([]byte, error) {
 	}
 
 	// 加密数据
-	ciphertext := aesGCM.Seal(nonce, nonce, plaintext, nil)
+	ciphertext := aesGCM.Seal(nonce, nonce, plaintext, aad)
 	return ciphertext, nil
 }
 
-// DecryptData 使用AES-GCM解密数据
+// DecryptDataWithAAD 使用AES-GCM解密数据并校验额外认证数据（AAD）
 // key 必须与加密时使用的key相同
-func DecryptData(ciphertext []byte, key []byte) ([]byte, error) {
+func DecryptDataWithAAD(ciphertext []byte, key []byte, aad []byte) ([]byte, error) {
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, err
@@ -57,7 +57,7 @@ func DecryptData(ciphertext []byte, key []byte) ([]byte, error) {
 	nonce, ciphertext := ciphertext[:nonceSize], ciphertext[nonceSize:]
 
 	// 解密数据
-	plaintext, err := aesGCM.Open(nil, nonce, ciphertext, nil)
+	plaintext, err := aesGCM.Open(nil, nonce, ciphertext, aad)
 	if err != nil {
 		return nil, err
 	}

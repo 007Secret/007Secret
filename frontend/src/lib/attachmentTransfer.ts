@@ -1,6 +1,7 @@
 export const maxAttachmentSize = 10 * 1024 * 1024
 
 export type TransferCredentials = { key: string; password: string }
+export type ExpectedAttachment = { name: string; size: number; type: string }
 export type TransferCallbacks = {
   onStatus?: (message: string) => void
   onProgress?: (transferred: number, total: number) => void
@@ -10,6 +11,8 @@ export type TransferCallbacks = {
 
 const chunkSize = 64 * 1024
 const connectionTimeout = 30_000
+const maxTransferDuration = 5 * 60_000
+const maxFilenameLength = 255
 const offlinePeerMessage = '无法建立 WebRTC 点对点连接。请确认发送方与接收方同时在线并保持页面打开，然后重试。'
 
 function signalingURL() {
@@ -123,7 +126,11 @@ export function startSendingAttachment(file: File, credentials: TransferCredenti
   return close
 }
 
-export function receiveAttachment(credentials: TransferCredentials, callbacks: TransferCallbacks = {}) {
+export function receiveAttachment(
+  credentials: TransferCredentials,
+  callbacks: TransferCallbacks = {},
+  expected?: ExpectedAttachment,
+) {
   if (typeof WebSocket === 'undefined' || typeof RTCPeerConnection === 'undefined') {
     callbacks.onError?.('当前浏览器不支持 WebRTC 点对点传输')
     return () => undefined
@@ -131,7 +138,7 @@ export function receiveAttachment(credentials: TransferCredentials, callbacks: T
   const socket = new WebSocket(signalingURL())
   const peer = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] })
   let received = 0
-  let metadata: { name: string; type: string; size: number } | null = null
+  let metadata: ExpectedAttachment | null = null
   const chunks: BlobPart[] = []
   let closed = false
   let connected = false
@@ -139,11 +146,13 @@ export function receiveAttachment(credentials: TransferCredentials, callbacks: T
   let hasLocalMdnsCandidate = false
   let hasRemoteMdnsCandidate = false
   let timeout: number | undefined
+  let transferTimer: number | undefined
 
   const close = () => {
     if (closed) return
     closed = true
     if (timeout) window.clearTimeout(timeout)
+    if (transferTimer) window.clearTimeout(transferTimer)
     peer.close()
     socket.close()
   }
@@ -204,27 +213,70 @@ export function receiveAttachment(credentials: TransferCredentials, callbacks: T
   peer.ondatachannel = ({ channel }) => {
     connected = true
     if (timeout) window.clearTimeout(timeout)
-    channel.onmessage = async ({ data }) => {
-      if (typeof data === 'string') {
-        const control = JSON.parse(data)
-        if (control.kind === 'metadata') {
-          if (!Number.isInteger(control.size) || control.size < 0 || control.size > maxAttachmentSize) {
-            fail('附件大小无效')
+    transferTimer = window.setTimeout(() => {
+      if (!closed) fail('附件传输超时，请重新尝试连接')
+    }, maxTransferDuration)
+
+    channel.onmessage = ({ data }) => {
+      if (closed) return
+      try {
+        if (typeof data === 'string') {
+          const control = JSON.parse(data)
+          if (control.kind === 'metadata') {
+            if (metadata !== null) {
+              fail('收到重复的附件元数据，已中止接收')
+              return
+            }
+            if (
+              typeof control.name !== 'string' ||
+              control.name.trim().length === 0 ||
+              control.name.length > maxFilenameLength ||
+              /[/\\]/.test(control.name)
+            ) {
+              fail('附件文件名无效')
+              return
+            }
+            if (!Number.isInteger(control.size) || control.size < 0 || control.size > maxAttachmentSize) {
+              fail('附件大小无效')
+              return
+            }
+            if (expected && (control.name !== expected.name || control.size !== expected.size)) {
+              fail('附件信息与分享记录不一致，已拒绝接收')
+              return
+            }
+            metadata = expected
+              ? { name: expected.name, size: expected.size, type: expected.type }
+              : { name: control.name, size: control.size, type: typeof control.type === 'string' ? control.type : '' }
             return
           }
-          metadata = control
+          if (control.kind === 'complete') {
+            if (!metadata || received !== metadata.size) {
+              fail('附件完整性校验失败')
+              return
+            }
+            if (transferTimer) window.clearTimeout(transferTimer)
+            channel.send(JSON.stringify({ kind: 'received' }))
+            callbacks.onComplete?.(new File([new Blob(chunks, { type: metadata.type })], metadata.name, { type: metadata.type }))
+            window.setTimeout(close, 100)
+          }
+          return
         }
-        if (control.kind === 'complete' && metadata && received === metadata.size) {
-          channel.send(JSON.stringify({ kind: 'received' }))
-          callbacks.onComplete?.(new File([new Blob(chunks, { type: metadata.type })], metadata.name, { type: metadata.type }))
-          window.setTimeout(close, 100)
+
+        if (!metadata) {
+          fail('未收到附件元数据，已中止接收')
+          return
         }
-        return
+        const chunk = data instanceof Blob ? data : new Blob([data])
+        if (received + chunk.size > metadata.size || received + chunk.size > maxAttachmentSize) {
+          fail('附件大小超出声明范围，已中止接收')
+          return
+        }
+        chunks.push(chunk)
+        received += chunk.size
+        callbacks.onProgress?.(received, metadata.size)
+      } catch {
+        fail('附件传输数据格式异常')
       }
-      const chunk = data instanceof Blob ? data : new Blob([data])
-      chunks.push(chunk)
-      received += chunk.size
-      if (metadata) callbacks.onProgress?.(received, metadata.size)
     }
   }
   return close

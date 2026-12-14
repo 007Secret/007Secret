@@ -5,7 +5,7 @@ import { maxAttachmentSize, receiveAttachment, startSendingAttachment } from '..
 class FakeChannel {
   bufferedAmount = 0
   onopen: (() => Promise<void> | void) | null = null
-  onmessage: ((event: { data: string }) => Promise<void> | void) | null = null
+  onmessage: ((event: { data: unknown }) => Promise<void> | void) | null = null
   send = vi.fn()
   close = vi.fn()
 }
@@ -13,6 +13,7 @@ class FakeChannel {
 class FakePeer {
   static instances: FakePeer[] = []
   onicecandidate: ((event: { candidate: unknown }) => void) | null = null
+  ondatachannel: ((event: { channel: FakeChannel }) => void) | null = null
   channel = new FakeChannel()
   createDataChannel = vi.fn(() => this.channel)
   createOffer = vi.fn(async () => ({ type: 'offer', sdp: 'fake-offer' }))
@@ -136,5 +137,47 @@ describe('attachment transfer', () => {
     expect(FakePeer.instances).toHaveLength(3)
 
     stop()
+  })
+
+  it('verifies expected attachment metadata and rejects chunk overflow or premature binary data', () => {
+    const expected = { name: 'report.pdf', size: 5, type: 'application/pdf' }
+
+    // 1. Premature binary chunk before metadata must abort immediately.
+    const prematureErr = vi.fn()
+    receiveAttachment({ key: 'k', password: 'p' }, { onError: prematureErr }, expected)
+    const ch1 = new FakeChannel()
+    FakePeer.instances[0].ondatachannel?.({ channel: ch1 })
+    ch1.onmessage?.({ data: new Blob(['abc']) })
+    expect(prematureErr).toHaveBeenCalledWith('未收到附件元数据，已中止接收')
+
+    // 2. Spoofed filename/size mismatching server-authenticated metadata must be rejected.
+    const spoofErr = vi.fn()
+    receiveAttachment({ key: 'k', password: 'p' }, { onError: spoofErr }, expected)
+    const ch2 = new FakeChannel()
+    FakePeer.instances[1].ondatachannel?.({ channel: ch2 })
+    ch2.onmessage?.({ data: JSON.stringify({ kind: 'metadata', name: 'evil.exe', size: 5, type: 'application/x-msdownload' }) })
+    expect(spoofErr).toHaveBeenCalledWith('附件信息与分享记录不一致，已拒绝接收')
+
+    // 3. Binary chunks exceeding declared metadata.size must abort before buffering unboundedly.
+    const overflowErr = vi.fn()
+    receiveAttachment({ key: 'k', password: 'p' }, { onError: overflowErr }, expected)
+    const ch3 = new FakeChannel()
+    FakePeer.instances[2].ondatachannel?.({ channel: ch3 })
+    ch3.onmessage?.({ data: JSON.stringify({ kind: 'metadata', ...expected }) })
+    ch3.onmessage?.({ data: new Blob(['123456']) })
+    expect(overflowErr).toHaveBeenCalledWith('附件大小超出声明范围，已中止接收')
+
+    // 4. Valid transfer matching expected metadata completes cleanly.
+    const onComplete = vi.fn()
+    receiveAttachment({ key: 'k', password: 'p' }, { onComplete }, expected)
+    const ch4 = new FakeChannel()
+    FakePeer.instances[3].ondatachannel?.({ channel: ch4 })
+    ch4.onmessage?.({ data: JSON.stringify({ kind: 'metadata', ...expected }) })
+    ch4.onmessage?.({ data: new Blob(['12']) })
+    ch4.onmessage?.({ data: new Blob(['345']) })
+    ch4.onmessage?.({ data: JSON.stringify({ kind: 'complete' }) })
+    expect(onComplete).toHaveBeenCalledOnce()
+    expect(onComplete.mock.calls[0][0].name).toBe('report.pdf')
+    expect(onComplete.mock.calls[0][0].size).toBe(5)
   })
 })

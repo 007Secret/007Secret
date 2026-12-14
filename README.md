@@ -41,17 +41,19 @@
 
 | 环境变量 | 说明 | 默认值 |
 | --- | --- | --- |
-| `REDIS_HOST` | Redis 主机名 | `localhost` |
+| `REDIS_HOST` | Redis 主机名 | `localhost`（Docker 镜像内为 `redis`） |
 | `REDIS_PORT` | Redis 端口 | `6379` |
-| `REDIS_PASSWORD` | Redis 密码 | 空 |
+| `REDIS_PASSWORD` | Redis 密码（Docker Compose 部署必填） | 空（手动启动时） |
 | `REDIS_DB` | Redis 数据库编号（非数字会导致启动失败） | `0` |
 | `PORT` | 后端 HTTP 端口 | `8080` |
-| `GIN_MODE` | `release` 关闭 Gin 调试日志（需配合 `gin.SetMode`，已在 main 中调用） | 未设置（debug） |
-| `LOAD_DOTENV` | 设为 `false` 时不读取 `.env` | `true` |
+| `GIN_MODE` | `release` 关闭 Gin 调试日志（`config.Init` 后自动应用） | 未设置（debug） |
+| `LOAD_DOTENV` | 设为 `false` 时不读取 `backend/.env` | `true` |
+| `TRUSTED_PROXIES` | 受信任反代 CIDR（逗号分隔，用于解析真实客户端 IP） | 本机回环与 RFC1918 私网段 |
+| `CORS_ALLOW_ORIGINS` | 显式允许的跨域来源（逗号分隔，同源反代部署无需配置） | 空（不开启跨域） |
 
 **两种启动方式，配置来源不同：**
 
-- **Docker**：唯一来源是镜像的 `backend/Dockerfile` 中的 `ENV`（`GIN_MODE=release`、`REDIS_HOST=redis`、`PORT=8080` 等），镜像里同时设置了 `LOAD_DOTENV=false`，因此**容器内不会读取 `.env`**。`docker-compose.yml` 不再重复声明这些变量。
+- **Docker Compose**：非敏感默认配置来自 `backend/Dockerfile` 中的 `ENV`（`GIN_MODE=release`、`REDIS_HOST=redis`、`PORT=8080`、`LOAD_DOTENV=false`）；敏感凭据 `REDIS_PASSWORD` 通过宿主机部署目录的 `.env` 在运行时注入给 `backend` 与 `redis`（避免写入镜像或代码库）。
 - **手动启动**：`backend/.env` 仅用于本地开发，从 `backend/.env.example` 复制即可，程序启动时自动加载。
 
 > 修改容器端口时需同步三处：`backend/Dockerfile` 的 `PORT` 与 `EXPOSE`、`frontend/Dockerfile` 的 `BACKEND_PORT`。
@@ -60,14 +62,15 @@
 
 ### 方式1：Docker Compose（推荐）
 
-配置全部在镜像 Dockerfile 中，**无需创建任何 `.env` 文件**：
+1. 在项目根目录生成 `.env` 并设置强随机 Redis 密码（参考 [`.env.example`](.env.example)）：
+   ```sh
+   umask 077
+   echo "REDIS_PASSWORD=$(openssl rand -hex 32)" > .env
+   ```
+2. 启动容器：`docker compose up -d --build`
+3. 访问 `http://127.0.0.1:8087`（默认仅绑定本机回环 `127.0.0.1:8087`；生产环境请通过宿主机 Nginx / 1Panel 443 HTTPS 反向代理，并在外层反代配置 `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` 以传递真实客户端 IP）
 
-1. 在项目根目录执行 `docker compose up -d --build`
-2. 访问 `http://localhost:8087`
-
-当前 Compose 使用固定镜像标签 `redis:8.2-alpine`，并设置 `pull_policy: missing`：本地已有该标签的镜像时直接使用，仅在缺少时拉取。镜像标签和拉取策略见 [docker-compose.yml](docker-compose.yml)。
-
-如需临时覆盖某项配置，用环境变量在运行期覆盖（不改文件）：`docker compose run -e REDIS_PASSWORD=xxx ...`，或在 `docker-compose.yml` 的 `backend` 服务下补一条 `environment`。
+当前 Compose 使用固定镜像标签 `redis:8.2-alpine`（纯内存模式、开启密码鉴权且不向宿主机映射 6379 端口），并设置 `pull_policy: missing`：本地已有该标签的镜像时直接使用，仅在缺少时拉取。镜像标签和拉取策略见 [docker-compose.yml](docker-compose.yml)。
 
 ### 方式2：手动安装
 

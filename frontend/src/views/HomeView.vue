@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, ref } from 'vue'
 import { maxAttachmentSize, startSendingAttachment } from '../lib/attachmentTransfer'
 import { formatFileSize } from '../lib/formatFileSize'
 
@@ -13,6 +13,14 @@ const copyMessage = ref('')
 const attachment = ref<File | null>(null)
 const attachmentError = ref('')
 const transferStatus = ref('')
+let stopSendingAttachment: (() => void) | undefined
+let sendAttempt = 0
+
+onBeforeUnmount(() => {
+  sendAttempt += 1
+  stopSendingAttachment?.()
+  stopSendingAttachment = undefined
+})
 
 const canSubmit = computed(() => content.value.trim().length > 0 && !loading.value && !attachmentError.value)
 
@@ -67,14 +75,20 @@ async function createSecret() {
     password.value = data.password
     showResult.value = true
     if (attachment.value) {
+      const attempt = ++sendAttempt
+      stopSendingAttachment?.()
       transferStatus.value = '等待接收者建立 WebRTC 点对点连接。发送方与接收方必须同时在线并保持页面打开。'
-      startSendingAttachment(attachment.value, data, {
-        onStatus: (message) => { transferStatus.value = message },
+      stopSendingAttachment = startSendingAttachment(attachment.value, data, {
+        onStatus: (message) => {
+          if (attempt === sendAttempt) transferStatus.value = message
+        },
         onProgress: (transferred, total) => {
-          transferStatus.value = `正在点对点发送附件：${Math.round(transferred / total * 100)}%`
+          if (attempt === sendAttempt) {
+            transferStatus.value = `正在点对点发送附件：${Math.round(transferred / total * 100)}%`
+          }
         },
         onError: (message) => {
-          transferStatus.value = message
+          if (attempt === sendAttempt) transferStatus.value = message
         },
       })
     }
@@ -96,6 +110,9 @@ async function copy(text: string, label: string) {
 }
 
 function reset() {
+  sendAttempt += 1
+  stopSendingAttachment?.()
+  stopSendingAttachment = undefined
   content.value = ''
   shareLink.value = ''
   password.value = ''

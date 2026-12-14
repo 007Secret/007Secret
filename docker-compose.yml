@@ -5,9 +5,15 @@ services:
       context: ./frontend
       dockerfile: Dockerfile
     ports:
-      - "8087:80"
+      # 仅绑定宿主机回环地址，由宿主机 Nginx / 1Panel 443 (HTTPS + WAF) 反向代理
+      - "127.0.0.1:8087:80"
     depends_on:
       - backend
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
     restart: unless-stopped
     networks:
       - 007Secret-network
@@ -17,13 +23,20 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile
-    # 后端配置不在 compose 里声明：镜像 Dockerfile 的 ENV 即为唯一来源
-    # （见 backend/Dockerfile）。本地 backend/.env 只服务于手动启动，
-    # 容器内由镜像里的 LOAD_DOTENV=false 保证不会读取 .env。
+    # 非敏感配置沿用 backend/Dockerfile 的 ENV，敏感凭据（REDIS_PASSWORD）
+    # 仅在运行时通过环境变量注入，避免写入镜像或 Git 仓库。
+    environment:
+      - REDIS_PASSWORD=${REDIS_PASSWORD:?REDIS_PASSWORD must be set}
     expose:
       - "8080"
     depends_on:
-      - redis
+      redis:
+        condition: service_healthy
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
     restart: unless-stopped
     networks:
       - 007Secret-network
@@ -32,8 +45,47 @@ services:
     container_name: 007secret-redis
     image: redis:8.2-alpine
     pull_policy: missing
+    # 绝不映射到宿主机或公网；容器间通过 007Secret-network 内部访问 redis:6379
     expose:
       - "6379"
+    command:
+      - redis-server
+      - --requirepass
+      - ${REDIS_PASSWORD:?REDIS_PASSWORD must be set}
+      # 阅后即焚密文仅存内存不落盘，并限制最大内存防止触发宿主机 OOM
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      - --maxmemory
+      - "256mb"
+      - --maxmemory-policy
+      - "noeviction"
+      # 禁用枚举与危险管理命令（backend 仅需 PING / SETNX / GET / DEL）
+      - --rename-command
+      - KEYS
+      - ""
+      - --rename-command
+      - CONFIG
+      - ""
+      - --rename-command
+      - FLUSHALL
+      - ""
+      - --rename-command
+      - FLUSHDB
+      - ""
+    environment:
+      - REDISCLI_AUTH=${REDIS_PASSWORD:?REDIS_PASSWORD must be set}
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
     restart: unless-stopped
     networks:
       - 007Secret-network

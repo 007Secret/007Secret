@@ -7,6 +7,8 @@ import (
 	"reflect"
 	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -96,8 +98,37 @@ func TestSecretHandlersRoundTripAttachmentMetadata(t *testing.T) {
 	if err := json.Unmarshal(createResponse.Body.Bytes(), &created); err != nil {
 		t.Fatalf("decode create response: %v", err)
 	}
+	if !regexp.MustCompile(`^[A-Za-z0-9]{16}$`).MatchString(created.Key) {
+		t.Fatalf("created share key = %q, want a 16-character alphanumeric key", created.Key)
+	}
 	if !regexp.MustCompile(`^[A-Za-z0-9]{6}$`).MatchString(created.Password) {
 		t.Fatalf("created extraction code = %q, want a six-character alphanumeric code", created.Password)
+	}
+
+	// Regression guard: Redis keys must never contain the raw share key or password.
+	redisKeys := server.Keys()
+	if len(redisKeys) != 1 {
+		t.Fatalf("redis key count = %d, want 1", len(redisKeys))
+	}
+	if !strings.HasPrefix(redisKeys[0], "secret:v2:") {
+		t.Fatalf("redis key = %q, want secret:v2: prefix", redisKeys[0])
+	}
+	if strings.Contains(redisKeys[0], created.Key) || strings.Contains(redisKeys[0], created.Password) {
+		t.Fatalf("redis key %q must not contain raw key or password", redisKeys[0])
+	}
+
+	// Wrong password must fail with 404 without burning the secret.
+	wrongRequest := httptest.NewRequest(http.MethodPost, "/api/secret/get?key="+created.Key, strings.NewReader(`{"password":"WRONG1"}`))
+	wrongRequest.Header.Set("Content-Type", "application/json")
+	wrongResponse := httptest.NewRecorder()
+	wrongContext, _ := gin.CreateTestContext(wrongResponse)
+	wrongContext.Request = wrongRequest
+	GetSecretHandler(wrongContext)
+	if wrongResponse.Code != http.StatusNotFound {
+		t.Fatalf("wrong password status = %d, want %d", wrongResponse.Code, http.StatusNotFound)
+	}
+	if len(server.Keys()) != 1 {
+		t.Fatalf("wrong password must not consume secret; remaining keys = %d", len(server.Keys()))
 	}
 
 	getRequest := httptest.NewRequest(http.MethodPost, "/api/secret/get?key="+created.Key, strings.NewReader(`{"password":"`+created.Password+`"}`))
@@ -121,10 +152,20 @@ func TestSecretHandlersRoundTripAttachmentMetadata(t *testing.T) {
 	if got := *retrieved.Attachment; got != (AttachmentMetadata{Name: "report.pdf", Size: 10485760, Type: "application/pdf"}) {
 		t.Fatalf("attachment = %#v, want report metadata", got)
 	}
+
+	// Second retrieval with the same valid credentials must fail (strictly one-time).
+	replayRequest := httptest.NewRequest(http.MethodPost, "/api/secret/get?key="+created.Key, strings.NewReader(`{"password":"`+created.Password+`"}`))
+	replayRequest.Header.Set("Content-Type", "application/json")
+	replayResponse := httptest.NewRecorder()
+	replayContext, _ := gin.CreateTestContext(replayResponse)
+	replayContext.Request = replayRequest
+	GetSecretHandler(replayContext)
+	if replayResponse.Code != http.StatusNotFound {
+		t.Fatalf("replay status = %d, want %d", replayResponse.Code, http.StatusNotFound)
+	}
 }
 
-func TestDecodeSecretPayload(t *testing.T) {
-	key := generateEncryptionKey("key", "password")
+func TestSecretEnvelopeRoundTripAndTamperRejection(t *testing.T) {
 	for _, test := range []struct {
 		name      string
 		plaintext string
@@ -150,27 +191,114 @@ func TestDecodeSecretPayload(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			encrypted, err := utils.EncryptData([]byte(test.plaintext), key)
+			envelope, err := encodeSecretEnvelope([]byte(test.plaintext), "share-key-123456", "Pass99")
 			if err != nil {
 				t.Fatal(err)
 			}
-			stored, err := compressData(encrypted)
-			if err != nil {
-				t.Fatal(err)
-			}
-			got, err := decodeSecretPayload(stored, key)
+			got, err := decodeSecretEnvelope(envelope, "share-key-123456", "Pass99")
 			if err != nil || !reflect.DeepEqual(got, test.want) {
 				t.Fatalf("decode = %#v, %v; want %#v, nil", got, err, test.want)
 			}
 
-			got, err = decodeSecretPayload(stored, generateEncryptionKey("other", "password"))
-			if err == nil || err.Error() != "Failed to decrypt data" || !reflect.DeepEqual(got, secretPayload{}) {
+			// Wrong password must fail authentication.
+			if got, err = decodeSecretEnvelope(envelope, "share-key-123456", "Wrong1"); err == nil || err.Error() != "Failed to decrypt data" || !reflect.DeepEqual(got, secretPayload{}) {
+				t.Fatalf("wrong password: got %#v, %v; want empty payload and decryption error", got, err)
+			}
+
+			// Wrong key (AAD mismatch) must fail authentication.
+			if got, err = decodeSecretEnvelope(envelope, "other-key-654321", "Pass99"); err == nil || err.Error() != "Failed to decrypt data" || !reflect.DeepEqual(got, secretPayload{}) {
 				t.Fatalf("wrong key: got %#v, %v; want empty payload and decryption error", got, err)
+			}
+
+			// Tampered ciphertext byte must fail authentication.
+			tampered := append([]byte(nil), envelope...)
+			tampered[len(tampered)-1] ^= 0xff
+			if _, err = decodeSecretEnvelope(tampered, "share-key-123456", "Pass99"); err == nil {
+				t.Fatal("tampered envelope should fail decryption")
 			}
 		})
 	}
 
-	if _, err := decodeSecretPayload([]byte("invalid gzip"), key); err == nil || err.Error() != "Failed to decompress data" {
-		t.Fatalf("invalid gzip: got %v, want decompression error", err)
+	if _, err := decodeSecretEnvelope([]byte("short"), "k", "p"); err == nil {
+		t.Fatal("truncated envelope should fail")
+	}
+
+	// Decompression bomb guard: oversized compressed payload must be rejected.
+	oversized, err := compressData([]byte(strings.Repeat("A", maxDecompressedPayload+1024)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := decompressData(oversized); err == nil {
+		t.Fatal("oversized gzip payload should be rejected")
+	}
+}
+
+func TestConcurrentGetSecretAllowsSingleWinner(t *testing.T) {
+	server := miniredis.RunT(t)
+	previousClient := utils.RedisClient
+	utils.RedisClient = redis.NewClient(&redis.Options{Addr: server.Addr()})
+	defer func() {
+		_ = utils.RedisClient.Close()
+		utils.RedisClient = previousClient
+	}()
+
+	createReq := httptest.NewRequest(http.MethodPost, "/api/secret", strings.NewReader(`{"content":"atomic-once"}`))
+	createReq.Header.Set("Content-Type", "application/json")
+	createRec := httptest.NewRecorder()
+	createCtx, _ := gin.CreateTestContext(createRec)
+	createCtx.Request = createReq
+	CreateSecretHandler(createCtx)
+	if createRec.Code != http.StatusOK {
+		t.Fatalf("create status = %d, want 200", createRec.Code)
+	}
+	var created SecretResponse
+	if err := json.Unmarshal(createRec.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+
+	const contenders = 8
+	var okCount, notFoundCount atomic.Int32
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(contenders)
+	for range contenders {
+		go func() {
+			defer wg.Done()
+			<-start
+			req := httptest.NewRequest(http.MethodPost, "/api/secret/get?key="+created.Key, strings.NewReader(`{"password":"`+created.Password+`"}`))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(rec)
+			ctx.Request = req
+			GetSecretHandler(ctx)
+			switch rec.Code {
+			case http.StatusOK:
+				okCount.Add(1)
+			case http.StatusNotFound:
+				notFoundCount.Add(1)
+			default:
+				t.Errorf("unexpected status %d", rec.Code)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if okCount.Load() != 1 || notFoundCount.Load() != contenders-1 {
+		t.Fatalf("winners = %d, misses = %d; want 1 winner and %d misses", okCount.Load(), notFoundCount.Load(), contenders-1)
+	}
+}
+
+func TestValidateAttachmentMetadataRejectsSpoofingAndOversizedFields(t *testing.T) {
+	for _, bad := range []*AttachmentMetadata{
+		{Name: "..", Size: 10, Type: "text/plain"},
+		{Name: "report_\u202Efdp.exe", Size: 10, Type: "application/pdf"},
+		{Name: "bad\x00name.txt", Size: 10, Type: "text/plain"},
+		{Name: strings.Repeat("a", maxAttachmentNameRunes+1), Size: 10, Type: "text/plain"},
+		{Name: "ok.txt", Size: 10, Type: strings.Repeat("t", maxAttachmentTypeBytes+1)},
+	} {
+		if err := validateAttachmentMetadata(bad); err == nil {
+			t.Fatalf("expected invalid metadata error for %#v", bad)
+		}
 	}
 }
