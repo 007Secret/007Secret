@@ -61,19 +61,6 @@ services:
       - "256mb"
       - --maxmemory-policy
       - "noeviction"
-      # 禁用枚举与危险管理命令（backend 仅需 PING / SETNX / GET / DEL）
-      - --rename-command
-      - KEYS
-      - ""
-      - --rename-command
-      - CONFIG
-      - ""
-      - --rename-command
-      - FLUSHALL
-      - ""
-      - --rename-command
-      - FLUSHDB
-      - ""
     environment:
       - REDISCLI_AUTH=${REDIS_PASSWORD:?REDIS_PASSWORD must be set}
     healthcheck:
